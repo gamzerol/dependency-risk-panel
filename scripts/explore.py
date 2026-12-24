@@ -32,8 +32,23 @@ r.raise_for_status()
 npm = r.json()
 save_raw("npm", npm)
 latest = npm["dist-tags"]["latest"]
-owner, repo = re.search(r"github\.com[/:]([^/]+)/([^/#]+?)(?:\.git)?$",
-                        npm["repository"]["url"]).groups()
+def parse_repo(value):
+    url = value.get("url", "") if isinstance(value, dict) else (value or "")
+    match = re.search(r"github(?:\.com)?[/:]([^/]+)/([^/#?]+)", url)
+    if not match and ":" not in url and url.count("/") == 1:
+        match = re.search(r"^([^/]+)/([^/]+)$", url)
+    if not match:
+        sys.exit(f"GitHub adresi okunamadı: {value!r}")
+    return match.group(1), match.group(2).removesuffix(".git")
+
+owner, repo = parse_repo(npm.get("repository"))
+r = requests.get(f"https://api.github.com/repos/{owner}/{repo}",
+                 headers=GH, timeout=30)
+r.raise_for_status()
+repo_info = r.json()
+save_raw("repo", repo_info)
+
+print("Arşivlenmiş:", "evet" if repo_info["archived"] else "hayır")
 
 since = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
 commits = get_all(f"https://api.github.com/repos/{owner}/{repo}/commits",
@@ -93,3 +108,22 @@ def report(label, rows, done_at):
 
 report("Issue kapanma", issues, lambda i: i["closed_at"])
 report("PR birleştirme", prs, lambda i: i["pull_request"].get("merged_at"))
+
+TEAM = {"OWNER", "MEMBER", "COLLABORATOR"}
+details = []
+for p in prs:
+    if p["pull_request"].get("merged_at"):
+        r = requests.get(p["pull_request"]["url"], headers=GH, timeout=30)
+        r.raise_for_status()
+        details.append(r.json())
+save_raw("merged_prs", details)
+
+mergers = {d["merged_by"]["login"] for d in details if d["merged_by"]}
+external = [i for i in prs
+            if i["author_association"] not in TEAM
+            and i["user"]["login"] not in mergers]
+
+print("PR birleştirenler:", ", ".join(sorted(mergers)) or "-")
+print("Hâlâ açık PR:", sum(i["state"] == "open" for i in prs))
+report("PR birleştirme (dış katkı)", external,
+       lambda i: i["pull_request"].get("merged_at"))
